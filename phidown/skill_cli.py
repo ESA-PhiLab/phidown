@@ -101,16 +101,19 @@ def _cursor_rule_text(source_dir: Path) -> str:
     skill_text = (source_dir / "SKILL.md").read_text(encoding="utf-8")
     body = _strip_frontmatter(skill_text)
     description = _description_from_skill(skill_text)
-    commands_path = source_dir / "references" / "commands.md"
-    commands = ""
-    if commands_path.is_file():
-        commands = "\n\n## Command Patterns\n\n" + commands_path.read_text(encoding="utf-8").strip()
+    references_dir = source_dir / "references"
+    ref_blocks: List[str] = []
+    if references_dir.is_dir():
+        ref_files = sorted(references_dir.glob("*.md"), key=lambda p: (p.name != "commands.md", p.name))
+        for ref_path in ref_files:
+            ref_blocks.append(ref_path.read_text(encoding="utf-8").strip())
+    references = ("\n\n" + "\n\n".join(ref_blocks)) if ref_blocks else ""
     return (
         "---\n"
         f"description: {json.dumps(description)}\n"
         "alwaysApply: false\n"
         "---\n\n"
-        f"{body}{commands}\n"
+        f"{body}{references}\n"
     )
 
 

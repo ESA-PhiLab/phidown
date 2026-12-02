@@ -14,6 +14,18 @@ and this project adheres to `Semantic Versioning <https://semver.org/spec/v2.0.0
 [Unreleased]
 ------------
 
+[0.1.34] - 2026-12-02
+---------------------
+
+### Added
+
+- Expanded the ``phidown`` agent skill (``skills/phidown`` and ``plugins/phidown/skills/phidown``) with modular workflow references for generic multi-product coupling (``references/coupling.md``), generic EO product + AIS maritime integration (``references/ais.md``), interactive AOI selection & Folium footprint visualization (``references/visualization.md``), and PhiSat-2 CLI/Python patterns (``references/commands.md``).
+
+### Changed
+
+- ``phidown skill add --engine cursor`` now bundles all ``references/*.md`` files into ``.cursor/rules/phidown.mdc`` instead of only ``references/commands.md``.
+- Synced ``plugins/phidown/skills/phidown`` with ``skills/phidown``.
+
 [0.1.33] - 2026-11-12
 ---------------------
 

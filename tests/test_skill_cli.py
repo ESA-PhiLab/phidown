@@ -19,6 +19,9 @@ def test_add_codex_installs_phidown_skill(monkeypatch, tmp_path):
     target = tmp_path / "codex" / "skills" / "phidown"
     assert (target / "SKILL.md").is_file()
     assert (target / "references" / "commands.md").is_file()
+    assert (target / "references" / "coupling.md").is_file()
+    assert (target / "references" / "ais.md").is_file()
+    assert (target / "references" / "visualization.md").is_file()
     assert (target / "agents" / "openai.yaml").is_file()
 
 
@@ -37,8 +40,12 @@ def test_add_all_installs_codex_claude_and_cursor(monkeypatch, tmp_path):
 
     cursor_rule = project / ".cursor" / "rules" / "phidown.mdc"
     assert cursor_rule.is_file()
-    assert "description:" in cursor_rule.read_text(encoding="utf-8")
-    assert "Phidown" in cursor_rule.read_text(encoding="utf-8")
+    rule_text = cursor_rule.read_text(encoding="utf-8")
+    assert "description:" in rule_text
+    assert "Phidown" in rule_text
+    assert "Multi-Product Coupling Workflow" in rule_text
+    assert "Generic EO Product + AIS Maritime Integration" in rule_text
+    assert "Interactive AOI Selection & Footprint Visualization" in rule_text
 
 
 def test_claude_install_uses_home_env_when_available(monkeypatch, tmp_path):

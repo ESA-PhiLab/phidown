@@ -1,4 +1,4 @@
 interface:
-  display_name: "Phidown Downloader"
-  short_description: "Search and download Copernicus data with phidown"
-  default_prompt: "Use $phidown to search Copernicus products and download data via phidown CLI or Python."
+  display_name: "Phidown EO Assistant"
+  short_description: "Search, couple, visualize, and download Copernicus, PhiSat-2, and AIS data with phidown"
+  default_prompt: "Use $phidown to search, couple, visualize, or download Copernicus, PhiSat-2, and AIS data via phidown CLI or Python."
