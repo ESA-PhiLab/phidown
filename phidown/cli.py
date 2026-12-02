@@ -1209,7 +1209,7 @@ Examples:
     parser.add_argument(
         '--version',
         action='version',
-        version='%(prog)s 0.1.33'
+        version='%(prog)s 0.1.34'
     )
     
     args = parser.parse_args()
