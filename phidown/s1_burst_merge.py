@@ -31,6 +31,7 @@ requested output directory.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -43,6 +44,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable, Sequence
 from xml.sax.saxutils import escape
+
+
+logger = logging.getLogger(__name__)
 
 
 _MANIFEST_NAMESPACES = {
@@ -114,6 +118,12 @@ _PRODUCT_PREFIXES = ("calibration-", "noise-", "rfi-")
 _PLATFORM_RE = re.compile(r"^(S1[ABC])(?:_|$)", re.IGNORECASE)
 _SWATH_POL_RE = re.compile(r"s1[abc]-(?P<swath>iw[1-3]|ew[1-5])-slc-(?P<pol>vv|vh|hh|hv)", re.IGNORECASE)
 _DATE_TOKEN_RE = re.compile(r"^\d{8}T\d{6}$")
+# CDSE burst products carry the ESA burst ID in their name, e.g.
+# S1A_SLC_20200106T164220_154935_IW1_VV_152540(.zip/.SAFE).
+_CDSE_BURST_NAME_RE = re.compile(
+    r"(?:^|_)(?P<burst_id>\d{1,6})_(?P<swath>(?:IW|EW)[1-5])_(?P<pol>VV|VH|HH|HV)(?:_|\.|$)",
+    re.IGNORECASE,
+)
 
 
 def _local_name(tag: str) -> str:
@@ -207,6 +217,49 @@ def _parse_int(value: str | None, field: str) -> int:
         return int(value)
     except ValueError as exc:
         raise BurstMergeError(f"Invalid {field}: {value!r}") from exc
+
+
+def _burst_id_from_name(name: str, swath: str) -> int | None:
+    """Return the ESA burst ID in a CDSE burst product name, if it is for ``swath``."""
+
+    for match in _CDSE_BURST_NAME_RE.finditer(name):
+        if match.group("swath").upper() == swath.upper():
+            return int(match.group("burst_id"))
+    return None
+
+
+def _resolve_burst_id(
+    burst: ET.Element,
+    swath: str,
+    source: Path,
+    name_hints: Sequence[str] = (),
+) -> int:
+    """Read a burst's ESA burst ID, falling back to the CDSE product name.
+
+    ``<burstId>`` exists in the annotations only since IPF 3.40. CDSE still
+    serves older bursts, whose burst ID is only part of the product name.
+    """
+
+    text = _first_text(burst, "burstId")
+    if text is not None and text.strip():
+        return _parse_int(text, "burstId")
+    for name in name_hints:
+        burst_id = _burst_id_from_name(name, swath)
+        if burst_id is not None:
+            logger.warning(
+                "%s has no <burstId> (processed with IPF < 3.40); using burst ID %d from the product name %s",
+                source,
+                burst_id,
+                name,
+            )
+            return burst_id
+    raise BurstMergeError(
+        f"Missing burstId in burst metadata of {source}. "
+        "The <burstId> annotation element exists only in products processed with "
+        "Sentinel-1 IPF 3.40 or later. For older bursts the ESA burst ID is read from "
+        f"the CDSE burst product name (e.g. S1A_SLC_20200106T164220_154935_{swath or 'IW1'}_VV_152540), "
+        "so keep that name on the SAFE directory or ZIP archive."
+    )
 
 
 def _parse_safe_name(path: Path) -> dict[str, str | int | None]:
@@ -362,7 +415,7 @@ def _read_manifest_for_safe(safe_path: Path) -> ET.Element | None:
     return _manifest_root(_read_xml(path)) if path.is_file() else None
 
 
-def _record_from_paths(safe_path: Path, data_path: Path) -> _BurstRecord:
+def _record_from_paths(safe_path: Path, data_path: Path, name_hints: Sequence[str] = ()) -> _BurstRecord:
     product_path, product, swath, polarization = _product_for_measurement(safe_path, data_path)
     burst_list = _child(_child(product, "swathTiming"), "burstList")
     bursts = _children(burst_list, "burst")
@@ -371,7 +424,7 @@ def _record_from_paths(safe_path: Path, data_path: Path) -> _BurstRecord:
             f"{product_path} contains {len(bursts)} bursts; each input SAFE must contain exactly one burst"
         )
     burst = bursts[0]
-    burst_id = _parse_int(_first_text(burst, "burstId"), "burstId")
+    burst_id = _resolve_burst_id(burst, swath, product_path, (safe_path.name, *name_hints))
 
     lines = _parse_int(_text(product, "swathTiming", "linesPerBurst"), "linesPerBurst")
     samples = _parse_int(_text(product, "swathTiming", "samplesPerBurst"), "samplesPerBurst")
@@ -636,6 +689,7 @@ def _record_from_raw_tree(
     swath: str,
     polarization: str,
     burst_index: int,
+    burst_id_override: int | None = None,
 ) -> _BurstRecord:
     root = _read_xml(metadata_path)
     source_product = _component_from_xml(root, "product", swath, polarization)
@@ -645,7 +699,18 @@ def _record_from_raw_tree(
     lines = _parse_int(_text(full_product, "swathTiming", "linesPerBurst"), "linesPerBurst")
     samples = _parse_int(_text(full_product, "swathTiming", "samplesPerBurst"), "samplesPerBurst")
     product, selected_burst = _localize_raw_product(full_product, burst_index, lines)
-    burst_id = _parse_int(_first_text(selected_burst, "burstId"), "burstId")
+    burst_id_text = _first_text(selected_burst, "burstId")
+    if burst_id_text is not None and burst_id_text.strip():
+        burst_id = _parse_int(burst_id_text, "burstId")
+    elif burst_id_override is not None:
+        burst_id = burst_id_override
+    else:
+        raise BurstMergeError(
+            f"Missing burstId in burst {burst_index} of {metadata_path}. "
+            "The <burstId> annotation element exists only in products processed with "
+            "Sentinel-1 IPF 3.40 or later; for older products give the ESA burst ID "
+            "as BURST_ID in the burst tree entry."
+        )
     start = _parse_time(_first_text(selected_burst, "azimuthTime", "sensingTime"))
     stop_text = _first_text(product, "productLastLineUtcTime")
     stop = _parse_time(stop_text) if stop_text else start + timedelta(seconds=max(0, lines - 1) * float(_first_text(product, "azimuthTimeInterval") or 0))
@@ -720,7 +785,25 @@ def _records_from_tree(path: Path) -> list[_BurstRecord]:
                         burst_index = int(raw_index)
                     except (TypeError, ValueError) as exc:
                         raise BurstMergeError(f"Invalid burst index {raw_index!r}") from exc
-                    records.append(_record_from_raw_tree(data_path.resolve(), metadata_path.resolve(), str(slc_name), str(swath), str(polarization), burst_index))
+                    burst_id_override = None
+                    if spec.get("BURST_ID") is not None:
+                        try:
+                            burst_id_override = int(spec["BURST_ID"])
+                        except (TypeError, ValueError) as exc:
+                            raise BurstMergeError(
+                                f"Invalid BURST_ID {spec['BURST_ID']!r} for {slc_name}/{swath}/{polarization}/{raw_index}"
+                            ) from exc
+                    records.append(
+                        _record_from_raw_tree(
+                            data_path.resolve(),
+                            metadata_path.resolve(),
+                            str(slc_name),
+                            str(swath),
+                            str(polarization),
+                            burst_index,
+                            burst_id_override=burst_id_override,
+                        )
+                    )
     if not records:
         raise BurstMergeError(f"Burst tree contains no burst records: {path}")
     return records
@@ -1606,10 +1689,18 @@ def merge_burst_safes(
     resolved_output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".phidown-burst-input-", dir=str(resolved_output)) as temporary:
         extracted_inputs = [path for path in input_paths if path not in archives]
+        archive_names: dict[Path, str] = {}
         for index, archive in enumerate(archives):
-            extracted_inputs.append(_extract_burst_archive(archive, Path(temporary) / f"archive-{index}"))
+            extracted = _extract_burst_archive(archive, Path(temporary) / f"archive-{index}")
+            extracted_inputs.append(extracted)
+            # Extraction loses the archive name, which may hold the burst ID.
+            archive_names[extracted.resolve()] = archive.name
         return _merge_burst_safes_without_archives(
-            extracted_inputs, resolved_output, output_name=output_name, overwrite=overwrite
+            extracted_inputs,
+            resolved_output,
+            output_name=output_name,
+            overwrite=overwrite,
+            archive_names=archive_names,
         )
 
 
@@ -1619,6 +1710,7 @@ def _merge_burst_safes_without_archives(
     *,
     output_name: str | None = None,
     overwrite: bool = False,
+    archive_names: dict[Path, str] | None = None,
 ) -> Path:
     """Merge downloaded single-burst SAFEs into one assembled SAFE.
 
@@ -1628,6 +1720,10 @@ def _merge_burst_safes_without_archives(
         output_name: Optional output SAFE name. ``.SAFE`` is appended when
             omitted. Without it, a Sentinel-1 product name is generated.
         overwrite: Replace an existing output SAFE.
+        archive_names: Maps each resolved extraction directory of a burst ZIP
+            to the archive's file name. A SAFE that is the only one under such
+            a directory uses the archive name as a fallback source of its
+            burst ID when its annotation has no ``<burstId>`` (IPF < 3.40).
 
     Returns:
         The path to the assembled SAFE directory.
@@ -1644,14 +1740,21 @@ def _merge_burst_safes_without_archives(
     records: list[_BurstRecord] = []
     for tree_path in json_inputs:
         records.extend(_records_from_tree(tree_path))
+    archive_hints: dict[Path, str] = {}
+    for directory, archive_name in (archive_names or {}).items():
+        inside = [safe_path for safe_path in safe_paths if safe_path.is_relative_to(directory)]
+        # With several SAFEs in one ZIP the archive name cannot tell them apart.
+        if len(inside) == 1:
+            archive_hints[inside[0]] = archive_name
     for safe_path in safe_paths:
+        name_hints = (archive_hints[safe_path],) if safe_path in archive_hints else ()
         measurements = sorted(
             file for file in (safe_path / "measurement").iterdir() if file.is_file() and file.suffix.lower() in _TIFF_SUFFIXES
         )
         if not measurements:
             raise BurstMergeError(f"No measurement TIFF found in {safe_path}")
         for measurement in measurements:
-            records.append(_record_from_paths(safe_path, measurement))
+            records.append(_record_from_paths(safe_path, measurement, name_hints))
     _validate_records(records)
 
     output_root = Path(output_dir).expanduser().resolve()

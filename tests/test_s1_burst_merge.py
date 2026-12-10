@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import copy
 import json
+import re
 import zipfile
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
@@ -520,3 +521,127 @@ def test_merge_rejects_a_path_as_output_name_and_touches_nothing(tmp_path, name,
     assert (destination / "keep.txt").read_text() == "keep"
     assert not output_dir.exists()
     assert not (tmp_path / "escaped.SAFE").exists()
+
+
+def _remove_burst_ids(safe: Path) -> Path:
+    """Make a burst SAFE look like one processed with IPF < 3.40."""
+    for annotation in (safe / "annotation").glob("*.xml"):
+        text = annotation.read_text(encoding="utf-8")
+        annotation.write_text(re.sub(r"<burstId>.*?</burstId>", "", text), encoding="utf-8")
+    return safe
+
+
+def test_burst_id_falls_back_to_cdse_safe_name_before_ipf_340(tmp_path, caplog):
+    inputs = tmp_path / "inputs"
+    first = _remove_burst_ids(_make_burst_safe(inputs, 1, 0, swath="IW1"))
+    second = _remove_burst_ids(_make_burst_safe(inputs, 2, 0, swath="IW1"))
+    first = first.rename(inputs / "S1A_SLC_20240102T030405_154935_IW1_VV_152540.SAFE")
+    second = second.rename(inputs / "S1A_SLC_20240102T030407_154936_IW1_VV_152540.SAFE")
+
+    with caplog.at_level("WARNING", logger="phidown.s1_burst_merge"):
+        output = merge_burst_safes([first, second], tmp_path / "output")
+
+    assert output.is_dir()
+    assert "using burst ID 154935" in caplog.text
+    assert "154936" in caplog.text
+    # The output keeps the pre-3.40 annotation layout.
+    annotation = next(path for path in (output / "annotation").glob("*.xml"))
+    assert "<burstId>" not in annotation.read_text(encoding="utf-8")
+
+
+def test_burst_id_falls_back_to_cdse_zip_name_before_ipf_340(tmp_path, caplog):
+    source = tmp_path / "source"
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    for ordinal, burst_id in enumerate((154935, 154936), start=1):
+        safe = _remove_burst_ids(_make_burst_safe(source, ordinal, 0, swath="IW1"))
+        name = f"S1A_SLC_2024010{ordinal}T030405_{burst_id}_IW1_VV_152540.zip"
+        with zipfile.ZipFile(archives / name, "w") as archive:
+            for item in safe.rglob("*"):
+                if item.is_file():
+                    archive.write(item, item.relative_to(source))
+
+    with caplog.at_level("WARNING", logger="phidown.s1_burst_merge"):
+        output = merge_burst_safes([archives], tmp_path / "out")
+
+    assert (output / "manifest.safe").exists()
+    assert "using burst ID 154935" in caplog.text
+    assert "154936" in caplog.text
+
+
+def test_burst_id_fallback_ignores_names_of_another_swath(tmp_path):
+    inputs = tmp_path / "inputs"
+    safe = _remove_burst_ids(_make_burst_safe(inputs, 1, 0, swath="IW1"))
+    safe = safe.rename(inputs / "S1A_SLC_20240102T030405_154935_IW2_VV_152540.SAFE")
+
+    with pytest.raises(BurstMergeError, match="IPF"):
+        merge_burst_safes([safe], tmp_path / "output")
+
+
+def test_missing_burst_id_without_usable_name_explains_ipf(tmp_path):
+    safe = _remove_burst_ids(_make_burst_safe(tmp_path / "inputs", 1, 0, swath="IW1"))
+
+    with pytest.raises(BurstMergeError, match="Missing burstId.*IPF"):
+        merge_burst_safes([safe], tmp_path / "output")
+
+
+def _pre_340_burst_tree(tmp_path, burst_ids):
+    start = BASE_TIME
+    product = ET.fromstring(_product_xml(burst_id=0, swath="IW1", start=start))
+    first_burst = product.find("swathTiming/burstList/burst")
+    first_burst.remove(first_burst.find("burstId"))
+    second_burst = copy.deepcopy(first_burst)
+    second_start = (start + timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+    second_burst.find("azimuthTime").text = second_start
+    second_burst.find("sensingTime").text = second_start
+    burst_list = product.find("swathTiming/burstList")
+    burst_list.append(second_burst)
+    burst_list.set("count", "2")
+    content = ET.Element("content")
+    content.extend(copy.deepcopy(list(product)))
+    combined = ET.Element("burst")
+    ET.SubElement(combined, "manifest").append(ET.Element("XFDU"))
+    metadata = ET.SubElement(combined, "metadata")
+    product_wrapper = ET.SubElement(metadata, "product")
+    ET.SubElement(product_wrapper, "swath").text = "IW1"
+    ET.SubElement(product_wrapper, "polarisation").text = "VV"
+    product_wrapper.append(content)
+    metadata_path = tmp_path / "combined.xml"
+    ET.ElementTree(combined).write(metadata_path, encoding="utf-8", xml_declaration=True)
+
+    bursts = {}
+    for index in (0, 1):
+        data_path = tmp_path / f"burst-{index}.tiff"
+        tifffile.imwrite(
+            data_path,
+            np.full((2, 3, 2), index + 1, dtype=np.int16),
+            metadata=None,
+            compression=None,
+            rowsperstrip=1,
+            photometric="minisblack",
+            planarconfig="contig",
+        )
+        entry = {"DATA": str(data_path), "METADATA": str(metadata_path)}
+        if burst_ids is not None:
+            entry["BURST_ID"] = burst_ids[index]
+        bursts[str(index)] = entry
+    tree = {"S1A_IW_SLC__1SDV_20240102T030405_20240102T030406_123456_000789_ABCD": {"IW1": {"VV": bursts}}}
+    tree_path = tmp_path / "slc-tree.json"
+    tree_path.write_text(json.dumps(tree), encoding="utf-8")
+    return tree_path
+
+
+def test_burst_tree_uses_burst_id_key_before_ipf_340(tmp_path):
+    tree_path = _pre_340_burst_tree(tmp_path, [154935, 154936])
+
+    output = merge_burst_safes([tree_path], tmp_path / "out")
+
+    merged = tifffile.imread(next((output / "measurement").glob("*.tiff")))
+    assert merged.shape == (4, 3)
+
+
+def test_burst_tree_without_burst_ids_names_the_burst_id_key(tmp_path):
+    tree_path = _pre_340_burst_tree(tmp_path, None)
+
+    with pytest.raises(BurstMergeError, match="BURST_ID"):
+        merge_burst_safes([tree_path], tmp_path / "out")
