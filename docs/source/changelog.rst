@@ -14,6 +14,10 @@ and this project adheres to `Semantic Versioning <https://semver.org/spec/v2.0.0
 [Unreleased]
 ------------
 
+### Fixed
+
+- ``merge_burst_safes`` no longer fails with ``BurstMergeError: Missing burstId in burst metadata`` for Sentinel-1 bursts processed with IPF older than 3.40, whose annotations have no ``<burstId>``. The ESA burst ID is then read from the CDSE burst product name (e.g. ``S1A_SLC_20200106T164220_154935_IW1_VV_152540``) of the SAFE directory or ZIP archive, with a warning, and JSON burst trees accept a ``BURST_ID`` key per burst. The merged annotations stay as in the original pre-3.40 SLC (`#43 <https://github.com/ESA-PhiLab/phidown/issues/43>`_).
+
 [0.1.33] - 2026-11-12
 ---------------------
 
